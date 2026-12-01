@@ -83,6 +83,7 @@ jobs:
       - name: Verify local CLI dispatch with production features
         working-directory: src/agent-sec-core/v2
         run: |
+          cargo test --locked -p asc-model-client -p asc-skill-score --lib
           PYTHONPATH="$PWD/../agent-sec-cli/src" ASC_TEST_WORKER_PYTHON=python \
             uv run --project ../skill-score-runtime --python 3.12.11 --frozen \
             cargo test --locked -p asc-cli --test skill_score
