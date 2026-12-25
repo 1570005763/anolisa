@@ -1,0 +1,314 @@
+--- a/src/agent-sec-core/v2/crates/asc-intent/prompts/command-proposal.md
++++ b/src/agent-sec-core/v2/crates/asc-intent/prompts/command-proposal.md
+@@ -43,6 +43,10 @@
+ 
+ 仅用 schema 定义的类型、动作和字段；principal 未绑定，文件用 resource is SecCore::File 与 resource.path。== 与 != 只接具体绝对路径（如 == "/work/repo/report.csv"）；目录子树必须写 like "/work/repo/src/*"，不要写 == "/work/repo/src/*"。process.spawn 的 resource 是 SecCore::Process，其 program 是程序名（如 "git"），不是路径，不要写 resource.path。
+ 
++当 ls、du、find 等操作明确要列举或遍历某个目录时，file.read 必须同时覆盖该目录本身及子项。例如工作目录为 /work 时，find cache -type f 的读取条件写成 resource.path == "/work/cache" || resource.path like "/work/cache/*"。不能只写其中一项。每个明确列出的目录分别处理，不能扩大到父目录或其他目录。读取单个文件、仅读取目录自身属性时不要套用此规则。这条说明不授予写权限。
++
++区分两个 program 字段。process.spawn 的 resource.program 表示命令名。context.input.program 表示可执行文件的规范绝对路径，context.input.cwd 表示规范绝对工作目录。通过 PATH 启动时，例如 awk orders.csv，只在启动规则中用 resource.program == "awk"。文件读取规则按 resource.path 限定订单文件，不能用 context.input.program == "awk"，不能猜测程序安装路径。未解析的 PATH 写入 caveats。保留命令中已知的必要限制。
++
+ context 只用于 when；schema 的必填请求字段不要求策略逐一约束，但不能省略命令需求中的已知必要条件或审批条件。
+ 
+ ## 示例
+--- a/src/agent-sec-core/v2/crates/asc-intent/src/policy_generator.rs
++++ b/src/agent-sec-core/v2/crates/asc-intent/src/policy_generator.rs
+@@ -233,7 +233,12 @@
+         }
+         // An empty policy is the answer for a command with no file, process or network action:
+         // it grants nothing, so `prepare_policy` admits it and the caveats stay attached.
+-        match crate::policy_validation::prepare_command_policy(&response.policy, path_program) {
++        let mut retry_hint = None;
++        match crate::policy_validation::prepare_command_policy(
++            &response.policy,
++            path_program,
++            &mut retry_hint,
++        ) {
+             Ok(artifact) => {
+                 check_deadline(deadline)?;
+                 return Ok(CommandPolicyOutcome::Candidate {
+@@ -251,7 +256,10 @@
+                 | PolicyError::Validation),
+             ) if attempt < COMMAND_ATTEMPTS => {
+                 check_deadline(deadline)?;
+-                rejection = Some(error.to_string());
++                rejection = Some(match retry_hint {
++                    Some(hint) => format!("{error} ({hint})"),
++                    None => error.to_string(),
++                });
+                 attempt += 1;
+             }
+             // After the single retry, a persistent path rejection describes the command, not a
+--- a/src/agent-sec-core/v2/crates/asc-intent/src/policy_validation.rs
++++ b/src/agent-sec-core/v2/crates/asc-intent/src/policy_validation.rs
+@@ -95,7 +95,7 @@
+ /// # Errors
+ /// Rejects invalid Cedar, non-canonical paths, unsupported policy features and oversized artifacts.
+ pub fn prepare_policy(model_text: &str) -> Result<Artifact, PolicyError> {
+-    prepare(model_text, &parse(model_text)?, false)
++    prepare(model_text, &parse(model_text)?, false, &mut None)
+ }
+ 
+ /// Renders a name-scoped launch rule for a recognized literal utility name.
+@@ -109,6 +109,7 @@
+ pub(crate) fn prepare_command_policy(
+     model_text: &str,
+     path_program: Option<&str>,
++    retry_hint: &mut Option<String>,
+ ) -> Result<Artifact, PolicyError> {
+     let policies = parse(model_text)?;
+     if let Some(program) = path_program
+@@ -121,9 +122,10 @@
+             )
+         })
+     {
+-        return prepare_policy(&format!("{model_text}\n{}", spawn_rule(program)));
+-    }
+-    prepare(model_text, &policies, false)
++        let text = format!("{model_text}\n{}", spawn_rule(program));
++        return prepare(&text, &parse(&text)?, false, retry_hint);
++    }
++    prepare(model_text, &policies, false, retry_hint)
+ }
+ 
+ /// Admits a task draft: the one place a `permit` may ask a human before it takes effect.
+@@ -132,7 +134,7 @@
+ /// Rejects invalid Cedar, paths, unsupported policy features and malformed confirmation advice.
+ pub fn prepare_task_policy(model_text: &str) -> Result<Artifact, PolicyError> {
+     let policies = parse(model_text)?;
+-    let mut artifact = prepare(model_text, &policies, true)?;
++    let mut artifact = prepare(model_text, &policies, true, &mut None)?;
+     let text = crate::task_normalization::normalize(model_text, &policies)?;
+     if text != model_text {
+         parse(&text)?;
+@@ -200,6 +202,7 @@
+     model_text: &str,
+     policies: &PolicySet,
+     confirmations: bool,
++    retry_hint: &mut Option<String>,
+ ) -> Result<Artifact, PolicyError> {
+     for policy in policies.policies() {
+         for (name, value) in policy.annotations() {
+@@ -220,7 +223,13 @@
+             _ => return Err(PolicyError::UnsupportedPolicy),
+         }
+         let est = policy.to_json().map_err(|_| PolicyError::Encoding)?;
+-        check_expression(&est["conditions"], 0)?;
++        let mut site = None;
++        if let Err(error) = check_expression(&est["conditions"], 0, &mut site) {
++            if let Some((field, operator)) = site {
++                *retry_hint = Some(path_hint(policy, &est, field, operator));
++            }
++            return Err(error);
++        }
+         // File/Subject UIDs are neither task paths nor trusted instance identities.
+         check_entity_references(&est)?;
+     }
+@@ -794,14 +803,54 @@
+     Ok(())
+ }
+ 
+-fn path_attribute(value: &Value) -> bool {
+-    value == &json!({".": {"left": {"Var": "resource"}, "attr": "path"}})
+-        || ["cwd", "program"].iter().any(|name| {
+-            value == &json!({".": {"left": {".": {"left": {"Var": "context"}, "attr": "input"}}, "attr": name}})
+-        })
+-}
+-
+-fn check_expression(value: &Value, depth: usize) -> Result<(), PolicyError> {
++// Never reflect model literals, annotations or arbitrary action names into retry instructions.
++fn path_hint(policy: &cedar_policy::Policy, est: &Value, field: &str, operator: &str) -> String {
++    // Cedar assigns policyN in source order. PolicySet iteration order is not source order.
++    let rule = policy
++        .id()
++        .to_string()
++        .strip_prefix("policy")
++        .and_then(|id| id.parse::<usize>().ok())
++        .and_then(|id| id.checked_add(1))
++        .map_or_else(String::new, |id| format!("rule {id}, "));
++    let action = match single_action(est) {
++        Some(
++            name @ ("file.read" | "file.write" | "file.exec" | "process.spawn" | "network.use"
++            | "network.send"),
++        ) => name,
++        _ => "condition",
++    };
++    let expected = match (field, operator) {
++        (_, "like") => "use a canonical absolute pattern with at most one trailing /*",
++        ("context.input.program", _) => {
++            "expected a canonical absolute executable path. Put a PATH command name in process.spawn resource.program and record unresolved PATH in caveats. Do not guess a path"
++        }
++        ("context.input.cwd", _) => "expected a canonical absolute working directory",
++        _ => "expected a canonical absolute file path",
++    };
++    format!("{rule}{action}, {field} {operator}: {expected}")
++}
++
++fn path_attribute(value: &Value) -> Option<&'static str> {
++    if value == &json!({".": {"left": {"Var": "resource"}, "attr": "path"}}) {
++        return Some("resource.path");
++    }
++    let attr = &value["."];
++    if attr["left"] != json!({".": {"left": {"Var": "context"}, "attr": "input"}}) {
++        return None;
++    }
++    match attr["attr"].as_str()? {
++        "cwd" => Some("context.input.cwd"),
++        "program" => Some("context.input.program"),
++        _ => None,
++    }
++}
++
++fn check_expression(
++    value: &Value,
++    depth: usize,
++    site: &mut Option<(&'static str, &'static str)>,
++) -> Result<(), PolicyError> {
+     if depth > 128 {
+         return Err(PolicyError::TooLarge);
+     }
+@@ -830,38 +879,31 @@
+     for op in ["==", "!="] {
+         if let Some(binary) = value.get(op) {
+             let (left, right) = (&binary["left"], &binary["right"]);
+-            let literal = if path_attribute(left) {
+-                Some(right)
+-            } else if path_attribute(right) {
+-                Some(left)
+-            } else {
+-                None
+-            };
+-            if let Some(literal) = literal {
++            let comparison = path_attribute(left)
++                .map(|field| (field, right))
++                .or_else(|| path_attribute(right).map(|field| (field, left)));
++            if let Some((field, literal)) = comparison {
+                 // A trailing `/*` belongs to a `like` pattern; as an equality literal it names no
+                 // concrete path and the projection cannot express it, so the model must retry.
+-                let Some(value) = literal["Value"].as_str() else {
+-                    return Err(PolicyError::InvalidPath);
++                let error = match literal["Value"].as_str() {
++                    Some(path) if path.ends_with("/*") => PolicyError::WildcardLiteral,
++                    Some(path) if absolute_path(path) => return Ok(()),
++                    _ => PolicyError::InvalidPath,
+                 };
+-                if value.ends_with("/*") {
+-                    return Err(PolicyError::WildcardLiteral);
+-                }
+-                return if absolute_path(value) {
+-                    Ok(())
+-                } else {
+-                    Err(PolicyError::InvalidPath)
+-                };
++                *site = Some((field, op));
++                return Err(error);
+             }
+         }
+     }
+     if let Some(like) = value.get("like")
+-        && path_attribute(&like["left"])
++        && let Some(field) = path_attribute(&like["left"])
+     {
+-        return check_pattern(&like["pattern"]);
++        return check_pattern(&like["pattern"]).inspect_err(|_| *site = Some((field, "like")));
+     }
+     // Policies are never rewritten by string replacement; an unchecked path read must fail rather
+     // than be guessed.
+-    if path_attribute(value) {
++    if let Some(field) = path_attribute(value) {
++        *site = Some((field, "expression"));
+         return Err(PolicyError::InvalidPath);
+     }
+     if value.get("Var").is_some_and(|var| var == "principal") {
+@@ -870,12 +912,12 @@
+     match value {
+         Value::Object(fields) => {
+             for child in fields.values() {
+-                check_expression(child, depth + 1)?;
++                check_expression(child, depth + 1, site)?;
+             }
+         }
+         Value::Array(values) => {
+             for child in values {
+-                check_expression(child, depth + 1)?;
++                check_expression(child, depth + 1, site)?;
+             }
+         }
+         _ => {}
+--- a/src/agent-sec-core/v2/crates/asc-intent/tests/command_retry.rs
++++ b/src/agent-sec-core/v2/crates/asc-intent/tests/command_retry.rs
+@@ -81,6 +81,8 @@
+             _: Instant,
+         ) -> Result<String, ProviderError> {
+             assert!(system.contains(asc_intent::CEDAR_SCHEMA));
++            assert!(system.contains("context.input.program"));
++            assert!(system.contains("resource.program"));
+             assert_eq!(
+                 serde_json::from_str::<serde_json::Value>(payload).unwrap(),
+                 json!({"command": "read -r line < report.csv", "cwd": "/tmp"})
+@@ -448,3 +450,65 @@
+         assert_eq!(provider.calls(), 1, "{command}");
+     }
+ }
++
++#[test]
++fn command_repair_identifies_the_rejected_field_without_replaying_model_data() {
++    let cmd = CommandInput {
++        command: "awk 'NR > 1 { n++ } END { print n+0 }' a.csv".into(),
++        cwd: "/tmp".into(),
++    };
++    let spawn = r#"permit(principal, action == SecCore::Action::"process.spawn", resource is SecCore::Process) when { resource.program == "awk" };"#;
++    let good = format!("{spawn}\n{VALID}");
++    for (condition, location) in [
++        (
++            r#"context.input.program == "awk""#,
++            "context.input.program ==",
++        ),
++        (
++            r#""secret-marker" != context.input.cwd"#,
++            "context.input.cwd !=",
++        ),
++        (r#"resource.path == "/tmp/*""#, "resource.path =="),
++        (
++            r#"resource.path like "secret-marker/*""#,
++            "resource.path like",
++        ),
++    ] {
++        let bad = good.replace(
++            r#""/tmp/a.csv" };"#,
++            &format!(r#""/tmp/a.csv" && {condition} }};"#),
++        );
++        let provider = Scripted::new(&[body(&bad), body(&good)]);
++        let outcome = propose_command(&provider, "fixture", &cmd, deadline()).unwrap();
++        let CommandPolicyOutcome::Candidate { policy, .. } = outcome else {
++            panic!("expected a repaired candidate");
++        };
++        assert_eq!(policy, good);
++        let requests = provider.payloads();
++        assert_eq!(requests.len(), 2);
++        let retry = &requests[1];
++        assert!(
++            retry.contains(&format!("rule 2, file.read, {location}")),
++            "{retry}"
++        );
++        assert!(!retry.contains("secret-marker"));
++        assert!(!retry.contains("permit("));
++        if location.starts_with("context.input.program") {
++            assert!(retry.contains("process.spawn resource.program"));
++            assert!(retry.contains("Do not guess a path"));
++        }
++    }
++}
++
++#[test]
++fn repeated_path_rejection_keeps_the_existing_clarification_boundary() {
++    let bad = body(&VALID.replace("/tmp/a.csv", "private-marker"));
++    let provider = Scripted::new(&[bad.clone(), bad]);
++    let result = propose_command(&provider, "fixture", &input(), deadline()).unwrap();
++    let CommandPolicyOutcome::NeedsClarification { reasons } = result else {
++        panic!("a second rejection must not grant access");
++    };
++    assert_eq!(reasons, [PolicyError::InvalidPath.to_string()]);
++    assert_eq!(provider.calls(), 2);
++    assert!(!provider.payloads()[1].contains("private-marker"));
++}

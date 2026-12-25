@@ -1,0 +1,31 @@
+--- a/src/agent-sec-core/v2/apps/asc-cli/src/sandbox/hook.rs
++++ b/src/agent-sec-core/v2/apps/asc-cli/src/sandbox/hook.rs
+@@ -211,7 +211,17 @@
+         &permissions,
+         client,
+     )?;
+-    let output = if matches!(
++    // Export only the permission projection, never launch arguments, environment or claim data.
++    let projection = (std::env::var_os("ASC_DEMO_PROJECTION").as_deref() == Some(OsStr::new("1")))
++        .then(|| {
++            serde_json::json!({
++                "decision": decision.decision_id,
++                "verdict": decision.verdict,
++                "requested": request.request.context.requested_permissions,
++                "effective": decision.effective_permissions,
++            })
++        });
++    let mut output = if matches!(
+         decision.verdict,
+         DecisionVerdict::Deny | DecisionVerdict::Defer
+     ) {
+@@ -263,6 +273,9 @@
+             "hookSpecificOutput":{"tool_input":{"command":command}}
+         })
+     };
++    if let Some(value) = projection {
++        output["demo_projection"] = value;
++    }
+     serde_json::to_writer(std::io::stdout().lock(), &output)?;
+     writeln!(std::io::stdout().lock())?;
+     Ok(0)

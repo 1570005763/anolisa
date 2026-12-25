@@ -1,0 +1,27 @@
+--- a/src/agent-sec-core/linux-sandbox/src/runtime.rs
++++ b/src/agent-sec-core/linux-sandbox/src/runtime.rs
+@@ -828,11 +828,19 @@
+     let prepared = prepare(spec)?;
+     let bwrap = checked_bwrap()?;
+     if !preflight && !prepared.root_writable && prepared.mounts.iter().any(|mount| mount.write) {
+-        // A failed diagnostic write must not reject an otherwise valid invocation.
+-        let _ = writeln!(
+-            std::io::stderr(),
+-            "linux-sandbox: warning: pre-existing hardlinks in writable paths may modify files outside write grants; writable paths are not scanned for hardlinks; continuing"
+-        );
++        // Only the dedicated Playground helper routes this advisory to the lab journal.
++        // Preserve stderr for other working directories or an unavailable log socket.
++        const NOTICE: &str = "linux-sandbox: warning: pre-existing hardlinks in writable paths may modify files outside write grants; writable paths are not scanned for hardlinks; continuing";
++        let logged = spec.launch.cwd == "/run/anolisa-task-policy"
++            && std::os::unix::net::UnixDatagram::unbound()
++                .and_then(|socket| {
++                    socket.set_nonblocking(true)?;
++                    socket.send_to(format!("<12>{NOTICE}").as_bytes(), "/dev/log")
++                })
++                .is_ok();
++        if !logged {
++            let _ = writeln!(std::io::stderr(), "{NOTICE}");
++        }
+     }
+     let layer = crate::landlock::select(landlock)?;
+     let (mut command, preserved) =
