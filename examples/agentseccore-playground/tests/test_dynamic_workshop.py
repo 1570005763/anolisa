@@ -221,6 +221,38 @@ class DynamicTests(unittest.TestCase):
             observer.observe_hook(payload)
             self.assertTrue(send.call_args.args[0]["receipt"])
 
+    def test_free_input_and_menu_do_not_share_execution_instructions(self):
+        from disk import CURL, HEAD, examples
+
+        def context(prompt, tools):
+            event = {"hook_event_name": "UserPromptSubmit", "prompt": prompt}
+            with patch.object(observer, "send", side_effect=lambda item: item):
+                flags = observer.observe_hook(event)
+            self.assertNotIn(prompt, str(flags))
+            with patch.object(self.session, "verify_workspace", return_value={"tools": tools}):
+                return self.session.context(flags, 501).decode()
+
+        with patch.object(self.session, "receipt_context", return_value="prior evidence"):
+            free = context("下载任意一张图片，保存到downloads目录", ["curl"])
+            custom = context("请把 https://example.org/sample.png 保存到 work/p.png", ["curl"])
+            local = context("在 work/ 里写入一行文本", [])
+            question = context("只解释做法，不执行", ["curl"])
+            menu = context(next(e.prompt for e in examples(["curl"]) if HEAD in e.task), ["curl"])
+        self.assertEqual(free, custom)
+        self.assertNotIn("example.org", custom)
+        self.assertIn("自行生成命令并调用 shell", free)
+        self.assertIn("同一张卡确认一次", free)
+        self.assertIn("只执行这一条 curl", free)
+        self.assertIn(CURL, free)
+        self.assertNotIn(CURL, local)
+        self.assertNotIn("prior evidence", free)
+        self.assertNotIn("alpinelinux.org", free)
+        self.assertIn("直接回答，不执行", question)
+        self.assertIn("实际调用一次", menu)
+        self.assertNotIn("自由联网", menu)
+        self.assertNotIn("python.org", menu)
+        self.assertFalse(self.session.calls)
+
     def test_context_requires_live_policy_binding_and_pinned_digest(self):
         policy = (demo.SKILL / "assets/playground.cedar").read_bytes()
         (self.row / ".demo/policy.cedar").write_bytes(policy)

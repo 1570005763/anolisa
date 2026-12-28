@@ -16,6 +16,7 @@ from typing import Any
 
 import picker
 from disk import (
+    CURL,
     INDEX,
     SIMULATED_VERSION,
     default_rules,
@@ -796,10 +797,28 @@ class Session:
             )
         else:
             parts.append(
-                "问题直接回答。默认权限上限为"
+                "上窗自由输入。菜单只是示例。仅询问方法、玩法、权限或回执时直接回答，不执行。"
+                "要求实际操作时，根据用户意图自行生成命令并调用 shell，用户给出原命令则保留原文。"
+                "无需先在对话中征求批准，不用菜单任务代替，不预判拦截。由 AgentSecCore 按次裁决。"
+                "只解释提问涉及的权限，不主动举例。确认按本次 Shell 调用合并，不按权限逐项弹卡。"
+                "同一条命令联网并写下载区，只需在同一张卡确认一次，实际范围看该次授权。"
+                "模拟磁盘的 downloads/、work/、cache/、trash/、backups/ 和 private/ 已创建。"
+                "用相对路径操作必要目标，不要为现有目录额外执行 mkdir。"
+                "如本人拒绝，只回复「本人拒绝，命令未启动」并结束，不询问是否重试。"
+                "默认权限上限为"
                 + picker.COMPACT_RULES
                 + "。下载和回收站可直接读，联网批准覆盖本次全部地址和端口。"
             )
+            if "curl" in ready.get("tools", []):
+                parts.append(
+                    "自由联网任务可用菜单之外的目标。用户指定网址就用原址，明确说任意时自己选。"
+                    "例如任意小图片可选 https://www.python.org/static/community_logos/python-logo.png 。"
+                    "说明实际目标与拟写入路径。自拟 HTTPS 命令使用本机参数 "
+                    f"{CURL} 。下载到已有目录时只执行这一条 curl，不拼接其他命令。"
+                    "用 -o 指定新的相对文件名，加 --no-clobber 和适当的 --max-filesize，"
+                    "用 -w 显示 HTTP 状态和下载字节数。"
+                    "不要上传本地数据或凭证、执行下载内容或自动重试。"
+                )
         if item.get("guide") or item.get("receipt"):
             guide = self.demo.SKILL / "references/experience.md"
             # A tour only needs navigation. Don't prime it with static fixture descriptions.

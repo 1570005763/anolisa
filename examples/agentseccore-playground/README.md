@@ -24,6 +24,11 @@ Ask what you can try before and after cleaning up old cache files. Suggestions
 follow the files still available. Use ← for examples and → for details in the
 lower pane.
 
+For a task outside the menu, ask Cosh to save a small public image in
+`downloads/`. Inspect the network and file permissions on the same approval
+card. Approve once to see the file appear, or decline to keep the command
+from starting. The two Alpine menu checks keep their original URLs.
+
 Compare moving a duplicate image with trying to delete a protected backup.
 The move needs approval and frees no disk space. The sandbox blocks writes to
 the backup. A request to measure the private directory is denied before launch.
