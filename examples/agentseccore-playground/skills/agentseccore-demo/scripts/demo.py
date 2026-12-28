@@ -376,6 +376,15 @@ def start_steps_pane(user, row, socket):
         check=True,
         timeout=10,
     )
+    # Keep the tmux paste buffer, but never forward selections to the host clipboard.
+    subprocess.run(
+        full.account_command(
+            user, "tmux", "-L", socket, "set-option", "-s", "set-clipboard", "off"
+        ),
+        env=full.LOGIN_ENV,
+        check=True,
+        timeout=10,
+    )
     # Bind only on this dedicated tmux server. No input ever goes to the approval pane.
     for key, action in (("F2", "Left"), ("F3", "Right")):
         subprocess.run(

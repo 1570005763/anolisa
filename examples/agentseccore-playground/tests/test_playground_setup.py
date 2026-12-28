@@ -203,16 +203,20 @@ class PlaygroundSetup(unittest.TestCase):
         self.assertIn("split-window", self.run.call_args_list[0].args[0])
         self.assertNotIn("-d", self.run.call_args_list[0].args[0])
         self.assertEqual(self.run.call_args_list[1].args[0][-2:], ("mouse", "on"))
-        key = self.run.call_args_list[2].args[0]
+        self.assertEqual(
+            self.run.call_args_list[2].args[0],
+            ("tmux", "-L", self.report.name, "set-option", "-s", "set-clipboard", "off"),
+        )
+        key = self.run.call_args_list[3].args[0]
         self.assertEqual(key[:3], ("tmux", "-L", self.report.name))
         self.assertEqual(
             key[3:], ("bind-key", "-n", "F2", "select-pane -t %7 ; send-keys -t %7 Left")
         )
         self.assertEqual(
-            self.run.call_args_list[3].args[0][3:],
+            self.run.call_args_list[4].args[0][3:],
             ("bind-key", "-n", "F3", "select-pane -t %7 ; send-keys -t %7 Right"),
         )
-        self.assertIn("#{==:#{pid},101}", self.run.call_args_list[4].args[0])
+        self.assertIn("#{==:#{pid},101}", self.run.call_args_list[5].args[0])
         self.controller.close.assert_called_once()
         self.teardown.assert_called_once()
         self.assertFalse(self.control.exists())

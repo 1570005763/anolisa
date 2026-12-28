@@ -33,6 +33,9 @@ Compare moving a duplicate image with trying to delete a protected backup.
 The move needs approval and frees no disk space. The sandbox blocks writes to
 the backup. A request to measure the private directory is denied before launch.
 
+Mouse selections stay in the Playground's tmux buffer. The session does
+not copy selected text to your computer's system clipboard.
+
 The sandbox hook covers Cosh Shell tool calls. Direct terminal input is outside
 that boundary. Network approval applies to all addresses and ports for that
 command. Use synthetic data only. Ask the management Agent to reset or clean
